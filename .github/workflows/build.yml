@@ -1,0 +1,499 @@
+name: Build Kernel (rodin)
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_repo:
+        description: "Kernel manifest repository URL"
+        required: true
+        default: "https://github.com/Artecxyz/kernel_manifest.git"
+        type: string
+      manifest_branch:
+        description: "Kernel manifest branch"
+        required: true
+        default: "bsp-rodin-c-oss"
+        type: string
+      publish_release:
+        description: "Publish flashable ZIP to GitHub Releases"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark GitHub Release as pre-release (Beta)"
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: "Custom release tag (leave empty for RedPanda-<ver>-<YYYYMMDD>)"
+        required: false
+        default: ""
+        type: string
+      release_notes:
+        description: "Optional changelog / notes for GitHub Release"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  TZ: "Asia/Jakarta"
+  KBUILD_BUILD_USER: "Artecxyz"
+  KBUILD_BUILD_HOST: "users"
+  CLANG_VER: "clang-r614150"
+  CLANG_BRANCH: "mirror-goog-main-llvm-toolchain-source"
+  CLANG_PIN: "a83b2dbffadbe45e7ec16e68498723a1e418fa19"
+  RUST_VER: "1.98.1"
+  RUST_BRANCH: "main-kernel"
+  RUST_PIN: "8c84d127f61700136e512aaf4a2732043936000c"
+  BINDGEN_VER: "0.73.2"
+
+jobs:
+  build-rodin:
+    name: Build Kernel (rodin)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Prepare disk space & 16G swap
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost || true
+          sudo fallocate -l 16G /mnt/swap_618 || sudo dd if=/dev/zero of=/mnt/swap_618 bs=1G count=16
+          sudo chmod 600 /mnt/swap_618
+          sudo mkswap /mnt/swap_618
+          sudo swapon /mnt/swap_618
+          free -h
+          df -h /
+
+      - name: Restore APT package cache
+        id: cache-apt
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.apt-pkg-cache
+          key: rodin618-apt-ubuntu2404-v1
+
+      - name: Install build dependencies
+        env:
+          APT_PACKAGES: "build-essential flex bison bc libelf-dev libdw-dev libssl-dev zlib1g-dev pkg-config dwarves cpio lz4 zip unzip"
+        run: |
+          set -euo pipefail
+          chmod +x scripts/cache_apt_pkgs.sh
+          bash scripts/cache_apt_pkgs.sh
+
+      - name: Save APT package cache
+        if: always() && steps.cache-apt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.apt-pkg-cache
+          key: rodin618-apt-ubuntu2404-v1
+
+      - name: Sync kernel sources via repo manifest
+        env:
+          MANIFEST_REPO: ${{ inputs.manifest_repo }}
+          MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.bin"
+          curl -fsSL --retry 5 --retry-delay 2 \
+            https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/.bin/repo"
+          chmod +x "$HOME/.bin/repo"
+          export PATH="$HOME/.bin:$PATH"
+
+          git config --global user.name "${KBUILD_BUILD_USER}"
+          git config --global user.email "${KBUILD_BUILD_USER}@users.noreply.github.com"
+          git config --global color.ui false
+
+          SRC_DIR="$GITHUB_WORKSPACE/src"
+          rm -rf "$SRC_DIR"
+          mkdir -p "$SRC_DIR" "$GITHUB_WORKSPACE/prebuilts"
+          ln -sfn "$GITHUB_WORKSPACE/prebuilts" "$SRC_DIR/prebuilts"
+
+          cd "$SRC_DIR"
+          repo init -u "$MANIFEST_REPO" -b "$MANIFEST_BRANCH" --depth=1 --no-repo-verify
+          repo sync -c --force-sync --no-clone-bundle --no-tags -j"$(nproc)"
+
+          python3 - "$SRC_DIR" "$GITHUB_ENV" <<'PY'
+          import datetime, os, subprocess, sys, xml.etree.ElementTree as ET
+
+          src_dir, env_path = sys.argv[1:3]
+          manifest = os.path.join(src_dir, ".repo/manifests/default.xml")
+          root = ET.parse(manifest).getroot()
+
+          remotes = {r.attrib["name"]: r.attrib["fetch"].rstrip("/") for r in root.findall("remote")}
+          default = root.find("default")
+          def_remote = default.attrib.get("remote", "") if default is not None else ""
+          def_rev = default.attrib.get("revision", "") if default is not None else ""
+
+          projects = []
+          for p in root.findall("project"):
+              path = p.attrib["path"]
+              name = p.attrib["name"]
+              rem = p.attrib.get("remote", def_remote)
+              rev = p.attrib.get("revision", def_rev)
+              fetch = remotes.get(rem, "https://github.com")
+              url = f"{fetch}/{name}.git"
+              full = os.path.join(src_dir, path)
+              sha = subprocess.check_output(["git", "-C", full, "rev-parse", "--short=12", "HEAD"], text=True).strip()
+              projects.append((path, url, rev, sha, full))
+
+          # Identify kernel root, device modules, and vendor modules from manifest paths
+          k_proj = next(p for p in projects if "/" not in p[0])
+          dm_proj = next(p for p in projects if "device_modules" in p[0])
+          km_proj = next(p for p in projects if p is not k_proj and p is not dm_proj)
+
+          now = datetime.datetime.now()
+          exports = {
+              "KDIR": k_proj[4],
+              "KERNEL_REPO": k_proj[1],
+              "KERNEL_BRANCH": k_proj[2],
+              "KERNEL_COMMIT": k_proj[3],
+              "DEVMOD_REPO": dm_proj[1],
+              "DEVMOD_BRANCH": dm_proj[2],
+              "DEVMOD_COMMIT": dm_proj[3],
+              "KMOD_REPO": km_proj[1],
+              "KMOD_BRANCH": km_proj[2],
+              "KMOD_COMMIT": km_proj[3],
+              "BUILD_DATE": now.strftime("%Y%m%d"),
+              "BUILD_DATE_ISO": now.strftime("%Y-%m-%d"),
+          }
+          with open(env_path, "a", encoding="utf-8") as f:
+              for k, v in exports.items():
+                  f.write(f"{k}={v}\n")
+
+          print(f"KDIR   : {k_proj[4]}")
+          print(f"Kernel : {k_proj[3]} ({k_proj[1]} @ {k_proj[2]})")
+          print(f"Devmod : {dm_proj[3]} ({dm_proj[1]} @ {dm_proj[2]})")
+          print(f"Kmod   : {km_proj[3]} ({km_proj[1]} @ {km_proj[2]})")
+          PY
+
+      - name: Verify committed symlinks
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          python3 - <<'PY'
+          import os, subprocess, sys
+          out = subprocess.check_output(['git', 'ls-files', '-s'], text=True)
+          bad, total = [], 0
+          for line in out.splitlines():
+              meta, path = line.split('\t', 1)
+              if meta.split()[0] != '120000':
+                  continue
+              total += 1
+              if not os.path.exists(path):
+                  bad.append(f'{path} -> {os.readlink(path)}')
+          if bad:
+              print(f'::error::Dangling symlinks found: {len(bad)}')
+              for b in bad[:25]:
+                  print('  ' + b)
+              sys.exit(1)
+          print(f'All {total} committed symlinks resolve OK')
+          PY
+
+      - name: Restore AOSP Clang cache
+        id: cache-clang
+        uses: actions/cache/restore@v4
+        with:
+          path: prebuilts/clang/host/linux-x86/clang-r614150
+          key: rodin618-clang-${{ env.CLANG_VER }}-${{ env.CLANG_PIN }}
+
+      - name: Restore AOSP Rust cache
+        id: cache-rust
+        uses: actions/cache/restore@v4
+        with:
+          path: prebuilts/rust-toolchain/linux-x86/1.98.1
+          key: rodin618-rust-${{ env.RUST_VER }}-${{ env.RUST_PIN }}
+
+      - name: Restore bindgen-cli cache
+        id: cache-bindgen
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin
+          key: rodin618-bindgen-${{ env.BINDGEN_VER }}-ubuntu2404
+
+      - name: Prepare AOSP Clang & Rust toolchains
+        run: |
+          set -euo pipefail
+          PRE="$GITHUB_WORKSPACE/prebuilts"
+          CLANG_DIR="$PRE/clang/host/linux-x86/$CLANG_VER"
+          RUST_DIR="$PRE/rust-toolchain/linux-x86/$RUST_VER"
+          mkdir -p "$PRE/clang/host/linux-x86" "$PRE/rust-toolchain/linux-x86"
+
+          fetch_sparse() {
+            local url="$1" pin="$2" subdir="$3" dest="$4" check_bin="$5"
+            if [ -x "$dest/$check_bin" ]; then
+              echo "Cache hit: $dest/$check_bin"
+              return 0
+            fi
+            local work="$RUNNER_TEMP/sparse-$(basename "$dest")"
+            rm -rf "$work" "$dest"
+            mkdir -p "$work"
+            git -C "$work" init -q
+            git -C "$work" remote add origin "$url"
+            git -C "$work" config core.sparseCheckout true
+            git -C "$work" sparse-checkout set "$subdir"
+            git -C "$work" fetch -q --depth=1 --filter=blob:none origin "$pin"
+            git -C "$work" checkout -q FETCH_HEAD
+            mkdir -p "$dest"
+            cp -a "$work/$subdir/." "$dest/"
+            rm -rf "$work"
+            test -x "$dest/$check_bin"
+          }
+
+          fetch_sparse "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86" \
+            "$CLANG_PIN" "$CLANG_VER" "$CLANG_DIR" "bin/clang"
+          fetch_sparse "https://android.googlesource.com/platform/prebuilts/rust-toolchain/linux-x86" \
+            "$RUST_PIN" "$RUST_VER" "$RUST_DIR" "bin/cargo"
+
+          "$CLANG_DIR/bin/clang" --version | head -n1
+          "$RUST_DIR/bin/rustc" --version
+
+      - name: Save AOSP Clang cache
+        if: always() && steps.cache-clang.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: prebuilts/clang/host/linux-x86/clang-r614150
+          key: rodin618-clang-${{ env.CLANG_VER }}-${{ env.CLANG_PIN }}
+
+      - name: Save AOSP Rust cache
+        if: always() && steps.cache-rust.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: prebuilts/rust-toolchain/linux-x86/1.98.1
+          key: rodin618-rust-${{ env.RUST_VER }}-${{ env.RUST_PIN }}
+
+      - name: Prepare bindgen-cli
+        run: |
+          set -euo pipefail
+          PRE="$GITHUB_WORKSPACE/prebuilts"
+          CLANG_DIR="$PRE/clang/host/linux-x86/$CLANG_VER"
+          RUST_DIR="$PRE/rust-toolchain/linux-x86/$RUST_VER"
+          export PATH="$RUST_DIR/bin:$PATH"
+          export LIBCLANG_PATH="$CLANG_DIR/lib"
+          if [ ! -x "$HOME/.cargo/bin/bindgen" ]; then
+            cargo install bindgen-cli --version "$BINDGEN_VER" --locked
+          fi
+          ln -sf "$HOME/.cargo/bin/bindgen" "$RUST_DIR/bin/bindgen"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/bindgen" --version
+
+      - name: Save bindgen-cli cache
+        if: always() && steps.cache-bindgen.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin
+          key: rodin618-bindgen-${{ env.BINDGEN_VER }}-ubuntu2404
+
+      - name: Verify toolchain & Rust availability
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          ./tools/pahole/pahole --version
+          make rustavailable
+
+      - name: Configure & verify gki_defconfig
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          make gki_defconfig
+          cp .config resolved.config
+
+          if grep -q '^CONFIG_KSU=' .config; then
+            echo "::error::CONFIG_KSU must not be enabled"
+            exit 1
+          fi
+          if grep -q '^CONFIG_DEVICE_MODULES_ALLOW_BUILTIN=y' .config; then
+            echo "::error::CONFIG_DEVICE_MODULES_ALLOW_BUILTIN must be disabled"
+            exit 1
+          fi
+
+          for sym in \
+            CONFIG_RUST=y \
+            CONFIG_ASHMEM=y \
+            CONFIG_LTO_NONE=y \
+            CONFIG_BBG=y \
+            CONFIG_DEBUG_INFO_BTF_MODULES=y \
+            CONFIG_MODULE_ALLOW_BTF_MISMATCH=y \
+            CONFIG_MQ_IOSCHED_ADIOS=y \
+            CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y \
+            CONFIG_LEDS_TRIGGER_BACKLIGHT_DRM=m \
+            CONFIG_MITEE_SUPPORT=m \
+            CONFIG_DEVICE_MODULES_ARM_FFA_TRANSPORT=m \
+            CONFIG_DEVICE_MODULES_TMEM_FFA=m \
+            CONFIG_MTK_DRM_V2_FULL=m \
+            CONFIG_MALI_MIDGARD=m \
+            CONFIG_MTK_COMBO_WIFI=m \
+            CONFIG_MTK_MET=m; do
+            grep -q "^${sym}$" .config || { echo "::error::Missing ${sym} in .config"; exit 1; }
+          done
+
+          grep -q 'ioremap_guard' .config || { echo "::error::ioremap_guard missing from CONFIG_CMDLINE"; exit 1; }
+          grep -q 'kasan=off' .config || { echo "::error::kasan=off missing from CONFIG_CMDLINE"; exit 1; }
+          grep -q 'baseband_guard' .config || { echo "::error::baseband_guard missing from CONFIG_LSM"; exit 1; }
+
+          for sym in \
+            CONFIG_PANIC_ON_OOPS \
+            CONFIG_GCMA \
+            CONFIG_UFS_MEDIATEK_MCQ \
+            CONFIG_SCSI_FASTDISCARD \
+            CONFIG_XIAOMI_BOOTMONITOR \
+            CONFIG_MTK_PGBOOST; do
+            if grep -q "^${sym}=[ym]" .config; then
+              echo "::error::${sym} should remain disabled for rodin hardware stability"
+              exit 1
+            fi
+          done
+
+          echo "Config verification passed ($(grep -c '=m$' .config) loadable modules)"
+
+      - name: Build kernel image and loadable modules
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          make -j"$(nproc)" CFLAGS_AUTOFDO_CLANG= RUSTFLAGS_AUTOFDO_CLANG= Image Image.lz4 modules
+
+          MAGIC=$(od -An -tx1 -N4 arch/arm64/boot/Image.lz4 | tr -d ' \n')
+          if [ "$MAGIC" != "02214c18" ]; then
+            lz4 -f -l -9 arch/arm64/boot/Image arch/arm64/boot/Image.lz4
+            MAGIC=$(od -An -tx1 -N4 arch/arm64/boot/Image.lz4 | tr -d ' \n')
+            [ "$MAGIC" = "02214c18" ] || { echo "::error::Image.lz4 magic is $MAGIC (expected 02214c18)"; exit 1; }
+          fi
+
+          KREL=$(cat include/config/kernel.release)
+          echo "KERNEL_RELEASE=${KREL}" >> "$GITHUB_ENV"
+          echo "KERNEL_VER=${KREL%%-*}" >> "$GITHUB_ENV"
+          echo "Built ${KREL}"
+
+      - name: Stage stripped modules & verify depmod graph
+        run: |
+          set -euo pipefail
+          MOD_STAGE="$GITHUB_WORKSPACE/mod_stage"
+          rm -rf "$MOD_STAGE"
+          mkdir -p "$MOD_STAGE"
+          cd "$KDIR"
+
+          make INSTALL_MOD_PATH="$MOD_STAGE" INSTALL_MOD_STRIP=1 modules_install
+          depmod -a -b "$MOD_STAGE" -F "$KDIR/System.map" "$KERNEL_RELEASE" 2>&1 | tee "$KDIR/depmod-check.txt"
+          if grep -qiE 'loop|cycle|circular' "$KDIR/depmod-check.txt"; then
+            echo "::error::Circular module dependency detected by depmod"
+            exit 1
+          fi
+
+      - name: Build flashable AnyKernel3 ZIP
+        run: |
+          set -euo pipefail
+          ZIP_BASE="RedPanda-${KERNEL_VER}-rodin-${BUILD_DATE}"
+          OUT_ZIP="$GITHUB_WORKSPACE/${ZIP_BASE}.zip"
+
+          python3 "$GITHUB_WORKSPACE/scripts/build_rodin_anykernel3.py" \
+            --mod-stage "$GITHUB_WORKSPACE/mod_stage" \
+            --image-lz4 "$KDIR/arch/arm64/boot/Image.lz4" \
+            --kernel-release "$KDIR/include/config/kernel.release" \
+            --resolved-config "$KDIR/resolved.config" \
+            --cache-dir "$RUNNER_TEMP/ak3_cache" \
+            --out-zip "$OUT_ZIP"
+
+          ZIP_SHA256="$(sha256sum "$OUT_ZIP" | awk '{print $1}')"
+          printf '%s  %s\n' "$ZIP_SHA256" "${ZIP_BASE}.zip" | tee "${OUT_ZIP}.sha256"
+          {
+            echo "AK3_ZIP_BASE=${ZIP_BASE}"
+            echo "AK3_ZIP_SHA256=${ZIP_SHA256}"
+          } >> "$GITHUB_ENV"
+
+      - name: Upload flashable AnyKernel3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.AK3_ZIP_BASE }}
+          path: |
+            ${{ env.AK3_ZIP_BASE }}.zip
+            ${{ env.AK3_ZIP_BASE }}.zip.sha256
+          if-no-files-found: error
+
+      - name: Generate build summary & release notes
+        id: summary-gen
+        env:
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/scripts/generate_build_summary.py" \
+            --kdir "$KDIR" \
+            --mod-stage "$GITHUB_WORKSPACE/mod_stage" \
+            --llvm-bin "$GITHUB_WORKSPACE/prebuilts/clang/host/linux-x86/$CLANG_VER/bin" \
+            --ak3-zip "$GITHUB_WORKSPACE/${AK3_ZIP_BASE}.zip" \
+            --ak3-sha256 "$AK3_ZIP_SHA256" \
+            --build-date "$BUILD_DATE_ISO" \
+            --clang-ver "$CLANG_VER" \
+            --rust-ver "$RUST_VER" \
+            --kernel-repo "$KERNEL_REPO" --kernel-branch "$KERNEL_BRANCH" --kernel-commit "$KERNEL_COMMIT" \
+            --devmod-repo "$DEVMOD_REPO" --devmod-branch "$DEVMOD_BRANCH" --devmod-commit "$DEVMOD_COMMIT" \
+            --kmod-repo "$KMOD_REPO" --kmod-branch "$KMOD_BRANCH" --kmod-commit "$KMOD_COMMIT" \
+            --release-notes "$RELEASE_NOTES" \
+            --out-summary "$RUNNER_TEMP/build-summary.md" \
+            --out-release-notes "$RUNNER_TEMP/release-notes.md"
+
+      - name: Publish GitHub Release
+        id: publish-release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG}"
+          if [ -z "$TAG" ]; then
+            TAG="RedPanda-${KERNEL_VER}-${BUILD_DATE}"
+            if gh release view "$TAG" >/dev/null 2>&1 || git ls-remote --tags origin "refs/tags/${TAG}" | grep -q .; then
+              TAG="${TAG}-${KERNEL_COMMIT:0:7}"
+            fi
+            if gh release view "$TAG" >/dev/null 2>&1 || git ls-remote --tags origin "refs/tags/${TAG}" | grep -q .; then
+              TAG="${TAG}-${GITHUB_RUN_NUMBER}"
+            fi
+          fi
+
+          TITLE="RedPanda ${KERNEL_VER} (rodin) — ${BUILD_DATE_ISO}"
+          ARGS=(
+            "$TAG"
+            "$GITHUB_WORKSPACE/${AK3_ZIP_BASE}.zip"
+            "$GITHUB_WORKSPACE/${AK3_ZIP_BASE}.zip.sha256"
+            --title "$TITLE"
+            --notes-file "$RUNNER_TEMP/release-notes.md"
+          )
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+
+          RELEASE_URL="$(gh release create "${ARGS[@]}" | tail -n1 | tr -d '[:space:]')"
+          {
+            echo "RELEASE_TAG=${TAG}"
+            echo "RELEASE_URL=${RELEASE_URL}"
+          } >> "$GITHUB_ENV"
+          echo "Published release: ${RELEASE_URL}"
+
+      - name: Write GitHub Job Summary
+        if: ${{ !cancelled() && steps.summary-gen.outcome == 'success' }}
+        env:
+          PUBLISH_OUTCOME: ${{ steps.publish-release.outcome }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/build-summary.md" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import os, sys
+          src, dst = sys.argv[1:3]
+          text = open(src, encoding="utf-8").read()
+          tag = os.environ.get("RELEASE_TAG", "")
+          url = os.environ.get("RELEASE_URL", "")
+          outcome = os.environ.get("PUBLISH_OUTCOME", "")
+          if tag and url:
+              cell = f"[`{tag}`]({url}) | Published"
+          elif outcome == "failure":
+              cell = "Release publish failed | Failed"
+          else:
+              cell = "Not published | Skipped"
+          text = text.replace("@RELEASE_STATUS_ROW@", cell)
+          with open(dst, "a", encoding="utf-8") as f:
+              f.write(text)
+          PY
