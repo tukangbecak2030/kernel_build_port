@@ -41,12 +41,12 @@ env:
   TZ: "Asia/Jakarta"
   KBUILD_BUILD_USER: "Artecxyz"
   KBUILD_BUILD_HOST: "users"
-  CLANG_VER: "clang-r614150"
-  CLANG_BRANCH: "mirror-goog-main-llvm-toolchain-source"
-  CLANG_PIN: "a83b2dbffadbe45e7ec16e68498723a1e418fa19"
-  RUST_VER: "1.98.1"
-  RUST_BRANCH: "main-kernel"
-  RUST_PIN: "8c84d127f61700136e512aaf4a2732043936000c"
+  CLANG_VER: "clang-r596125"
+  CLANG_BRANCH: "main-kernel-2026"
+  CLANG_PIN: "4a7d0a5e443c27d8f68fbd46abfab464e1355a69"
+  RUST_VER: "1.91.1.p5"
+  RUST_BRANCH: "main-kernel-2026"
+  RUST_PIN: "bd37566402c8fca6bededdd4932cd33cc4baa3ab"
   BINDGEN_VER: "0.73.2"
 
 jobs:
@@ -198,14 +198,14 @@ jobs:
         id: cache-clang
         uses: actions/cache/restore@v4
         with:
-          path: prebuilts/clang/host/linux-x86/clang-r614150
+          path: prebuilts/clang/host/linux-x86/${{ env.CLANG_VER }}
           key: rodin618-clang-${{ env.CLANG_VER }}-${{ env.CLANG_PIN }}
 
       - name: Restore AOSP Rust cache
         id: cache-rust
         uses: actions/cache/restore@v4
         with:
-          path: prebuilts/rust-toolchain/linux-x86/1.98.1
+          path: prebuilts/rust-toolchain/linux-x86/${{ env.RUST_VER }}
           key: rodin618-rust-${{ env.RUST_VER }}-${{ env.RUST_PIN }}
 
       - name: Restore bindgen-cli cache
@@ -256,14 +256,14 @@ jobs:
         if: always() && steps.cache-clang.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: prebuilts/clang/host/linux-x86/clang-r614150
+          path: prebuilts/clang/host/linux-x86/${{ env.CLANG_VER }}
           key: rodin618-clang-${{ env.CLANG_VER }}-${{ env.CLANG_PIN }}
 
       - name: Save AOSP Rust cache
         if: always() && steps.cache-rust.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: prebuilts/rust-toolchain/linux-x86/1.98.1
+          path: prebuilts/rust-toolchain/linux-x86/${{ env.RUST_VER }}
           key: rodin618-rust-${{ env.RUST_VER }}-${{ env.RUST_PIN }}
 
       - name: Prepare bindgen-cli
