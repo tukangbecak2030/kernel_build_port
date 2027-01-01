@@ -47,6 +47,8 @@ function filter_load_file(in_path, out_path,    line, s, has_ko, nm, fn, out_nam
         if (s == "" || substr(s, 1, 1) == "#")
             continue
         has_ko = (s ~ /\.ko$/) ? 1 : 0
+        if (cnt == 0)
+            last_has_ko = has_ko
         nm = norm(s)
         if (nm == "" || (nm in seen))
             continue
@@ -122,10 +124,23 @@ BEGIN {
     close(f)
 
     # 5. Filter ROM's modules.load (and optional modules.load.recovery)
+    last_has_ko = 1
     kept_main = filter_load_file(load_main, out_dir "/modules.load")
+    main_has_ko = last_has_ko
     kept_rec = 0
     if (load_rec != "") {
         kept_rec = filter_load_file(load_rec, out_dir "/modules.load.recovery")
+    }
+
+    # Ensure MT6899 GPS data-link driver loads when a ROM omits it from modules.load/init
+    if (mode == "vendor_dlkm" && ("gps_drv_dl_v051" in ko_fn) && !("gps_drv_dl_v051" in seeds)) {
+        gps_out = ko_fn["gps_drv_dl_v051"]
+        if (!main_has_ko)
+            sub(/\.ko$/, "", gps_out)
+        print gps_out >> (out_dir "/modules.load")
+        close(out_dir "/modules.load")
+        seeds["gps_drv_dl_v051"] = 1
+        kept_main++
     }
 
     # Fail closed if any non-builtin, non-dropped module is missing
