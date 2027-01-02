@@ -192,14 +192,14 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: prebuilts/llvm-23.1.8-rust-1.100.1
-          key: rodin73-llvm-23.1.8-rust-1.100.1-${{ env.LLVM_RUST_SHA256 }}
+          key: rodin73-llvm-23.1.8-rust-1.100.1-${{ env.LLVM_RUST_SHA256 }}-v2
 
       - name: Restore bindgen-cli cache
         id: cache-bindgen
         uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin
-          key: rodin73-bindgen-${{ env.BINDGEN_VER }}-ubuntu2404
+          key: rodin73-bindgen-${{ env.BINDGEN_VER }}-ubuntu2404-v2
 
       - name: Prepare pinned LLVM 23.1.8 + Rust 1.100.1 toolchain
         run: |
@@ -215,8 +215,8 @@ jobs:
             mkdir -p "$TOOLCHAIN_DIR" "$RUNNER_TEMP/llvm_extract"
             tar -xJf "$TAR_PATH" -C "$RUNNER_TEMP/llvm_extract"
             rm -f "$TAR_PATH"
-            CLANG_BIN="$(find "$RUNNER_TEMP/llvm_extract" -maxdepth 3 -type f -name clang -path '*/bin/clang' | head -n1)"
-            [ -n "$CLANG_BIN" ] || { echo "::error::Could not locate bin/clang inside ${LLVM_RUST_ARCHIVE}"; exit 1; }
+            CLANG_BIN="$(find "$RUNNER_TEMP/llvm_extract" -maxdepth 4 \( -type f -o -type l \) -name clang -path '*/bin/clang' | head -n1)"
+            [ -n "$CLANG_BIN" ] || { ls -la "$RUNNER_TEMP/llvm_extract"; echo "::error::Could not locate bin/clang inside ${LLVM_RUST_ARCHIVE}"; exit 1; }
             cp -a "$(dirname "$(dirname "$CLANG_BIN")")/." "$TOOLCHAIN_DIR/"
             rm -rf "$RUNNER_TEMP/llvm_extract"
           else
@@ -227,22 +227,25 @@ jobs:
           test -x "$TOOLCHAIN_DIR/bin/rustc"
           echo "TOOLCHAIN_DIR=${TOOLCHAIN_DIR}" >> "$GITHUB_ENV"
           echo "LLVM_BIN=${TOOLCHAIN_DIR}/bin" >> "$GITHUB_ENV"
+          if [ -d "$TOOLCHAIN_DIR/lib" ]; then
+            echo "LIBCLANG_PATH=${TOOLCHAIN_DIR}/lib" >> "$GITHUB_ENV"
+          fi
           echo "$TOOLCHAIN_DIR/bin" >> "$GITHUB_PATH"
 
           "$TOOLCHAIN_DIR/bin/clang" --version | head -n1
           "$TOOLCHAIN_DIR/bin/rustc" --version
 
       - name: Save LLVM+Rust toolchain cache
-        if: always() && steps.cache-toolchain.outputs.cache-hit != 'true'
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: prebuilts/llvm-23.1.8-rust-1.100.1
-          key: rodin73-llvm-23.1.8-rust-1.100.1-${{ env.LLVM_RUST_SHA256 }}
+          key: rodin73-llvm-23.1.8-rust-1.100.1-${{ env.LLVM_RUST_SHA256 }}-v2
 
       - name: Prepare bindgen-cli 0.72.1
         run: |
           set -euo pipefail
-          export LIBCLANG_PATH="$TOOLCHAIN_DIR/lib"
+          export LIBCLANG_PATH="${LIBCLANG_PATH:-$TOOLCHAIN_DIR/lib}"
           if [ ! -x "$HOME/.cargo/bin/bindgen" ]; then
             cargo install bindgen-cli --version "$BINDGEN_VER" --locked
           fi
@@ -251,11 +254,11 @@ jobs:
           "$HOME/.cargo/bin/bindgen" --version
 
       - name: Save bindgen-cli cache
-        if: always() && steps.cache-bindgen.outputs.cache-hit != 'true'
+        if: steps.cache-bindgen.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cargo/bin
-          key: rodin73-bindgen-${{ env.BINDGEN_VER }}-ubuntu2404
+          key: rodin73-bindgen-${{ env.BINDGEN_VER }}-ubuntu2404-v2
 
       - name: Verify toolchain, pahole & Rust availability
         run: |
