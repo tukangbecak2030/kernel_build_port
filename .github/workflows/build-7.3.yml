@@ -375,7 +375,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$KDIR"
-          make -k -j"$(nproc)" PAHOLE="$PAHOLE" LLVM=1 LLVM_IAS=1 \
+          make -j"$(nproc)" PAHOLE="$PAHOLE" LLVM=1 LLVM_IAS=1 \
             CFLAGS_AUTOFDO_CLANG= RUSTFLAGS_AUTOFDO_CLANG= \
             Image Image.lz4 modules
 
