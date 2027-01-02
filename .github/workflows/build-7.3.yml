@@ -250,8 +250,9 @@ jobs:
             cargo install bindgen-cli --version "$BINDGEN_VER" --locked
           fi
           ln -sf "$HOME/.cargo/bin/bindgen" "$TOOLCHAIN_DIR/bin/bindgen"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/bindgen" --version
+          echo "RUSTC=${TOOLCHAIN_DIR}/bin/rustc" >> "$GITHUB_ENV"
+          echo "BINDGEN=${TOOLCHAIN_DIR}/bin/bindgen" >> "$GITHUB_ENV"
+          "$TOOLCHAIN_DIR/bin/bindgen" --version
 
       - name: Save bindgen-cli cache
         if: steps.cache-bindgen.outputs.cache-hit != 'true'
@@ -264,9 +265,10 @@ jobs:
         run: |
           set -euo pipefail
           cd "$KDIR"
+          which clang rustc bindgen
           test -x "$PAHOLE" || { echo "::error::Missing executable pahole at $PAHOLE"; exit 1; }
           "$PAHOLE" --version
-          make PAHOLE="$PAHOLE" LLVM=1 LLVM_IAS=1 rustavailable
+          make PAHOLE="$PAHOLE" LLVM=1 LLVM_IAS=1 RUSTC="$RUSTC" BINDGEN="$BINDGEN" rustavailable
 
       - name: Configure & verify gki_defconfig + rodin.config
         run: |
