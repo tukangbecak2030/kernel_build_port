@@ -376,6 +376,7 @@ jobs:
           set -euo pipefail
           cd "$KDIR"
           make -j"$(nproc)" PAHOLE="$PAHOLE" LLVM=1 LLVM_IAS=1 \
+            RUSTC="$RUSTC" BINDGEN="$BINDGEN" \
             CFLAGS_AUTOFDO_CLANG= RUSTFLAGS_AUTOFDO_CLANG= \
             Image Image.lz4 modules
 
@@ -406,6 +407,79 @@ jobs:
             --vmlinux "$KDIR/vmlinux" \
             --modules "$MOD_STAGE/lib/modules/$KERNEL_RELEASE" \
             | tee "$KDIR/kcfi-scan.txt"
+
+          XHCI_KO="$(find "$MOD_STAGE/lib/modules/$KERNEL_RELEASE" -name 'xhci-mtk-hcd-v2.ko' | head -n1)"
+          [ -n "$XHCI_KO" ] || { echo "::error::Missing xhci-mtk-hcd-v2.ko in $MOD_STAGE"; exit 1; }
+          python3 - "$PAHOLE" "$KDIR/vmlinux" "$XHCI_KO" <<'PY'
+          import re, subprocess, sys
+
+          pahole, vmlinux, xhci_ko = sys.argv[1:4]
+          CHECKS = {
+              "xhci_hcd": (False, ["dbc", "hw_ports", "dcbaa", "devs"]),
+              "xhci_port": (True, ["hw_portnum", "lpm_incapable"]),
+              "xhci_virt_device": (False, ["debugfs_private", "current_mel", "eps"]),
+              "xhci_ring": (False, ["trb_address_map", "enq_seg", "deq_seg"]),
+              "xhci_segment": (False, ["trbs", "dma", "num", "next"]),
+          }
+          MEMBER_RE = re.compile(
+              r"\b([A-Za-z_]\w*)\s*(?::\s*\d+|\[[^\]]*\])*\s*;\s*/\*\s*(\d+)(?::\s*(\d+))?\s+\d+\s*\*/"
+          )
+          SIZE_RE = re.compile(r"/\*\s*size:\s*(\d+)\b")
+          CMT_RE = re.compile(r"/\*.*?\*/")
+
+          def parse_structs(cmd, struct_name):
+              out = subprocess.check_output(cmd, text=True)
+              blocks = []
+              in_struct = False
+              depth = 0
+              size = None
+              fields = {}
+              hdr = f"struct {struct_name} {{"
+              for line in out.splitlines():
+                  s = line.strip()
+                  if not in_struct:
+                      if s.startswith(hdr):
+                          in_struct = True
+                          code = CMT_RE.sub("", s)
+                          depth = code.count("{") - code.count("}")
+                          size = None
+                          fields = {}
+                      continue
+                  if depth == 1:
+                      m = MEMBER_RE.search(line)
+                      if m:
+                          name, byte_off, bit_off = m.group(1), int(m.group(2)), m.group(3)
+                          fields[name] = (byte_off, int(bit_off) if bit_off is not None else None)
+                      sm = SIZE_RE.search(s)
+                      if sm:
+                          size = int(sm.group(1))
+                  code = CMT_RE.sub("", s)
+                  depth += code.count("{") - code.count("}")
+                  if depth <= 0:
+                      blocks.append((size, fields))
+                      in_struct = False
+              return blocks
+
+          for struct_name, (check_size, want_fields) in CHECKS.items():
+              vm_blocks = parse_structs([pahole, "-F", "btf", "-C", struct_name, vmlinux], struct_name)
+              ko_blocks = parse_structs([pahole, "-F", "btf", "--btf_base", vmlinux, "-C", struct_name, xhci_ko], struct_name)
+              assert len(vm_blocks) == 1, f"{struct_name}: expected 1 vmlinux BTF block, got {len(vm_blocks)}"
+              assert len(ko_blocks) >= 1, f"{struct_name}: missing module BTF block in {xhci_ko}"
+              vm_size, vm_fields = vm_blocks[0]
+              if check_size:
+                  assert vm_size is not None, f"{struct_name}: missing size in vmlinux BTF"
+              for fld in want_fields:
+                  assert fld in vm_fields, f"{struct_name}.{fld} missing in vmlinux BTF"
+              for idx, (ko_size, ko_fields) in enumerate(ko_blocks):
+                  if check_size:
+                      assert ko_size == vm_size, f"{struct_name}[{idx}] size mismatch: vmlinux={vm_size} vs ko={ko_size}"
+                  for fld in want_fields:
+                      assert fld in ko_fields, f"{struct_name}[{idx}].{fld} missing in module BTF"
+                      assert ko_fields[fld] == vm_fields[fld], (
+                          f"{struct_name}[{idx}].{fld} offset mismatch: vmlinux={vm_fields[fld]} vs ko={ko_fields[fld]}"
+                      )
+              print(f"BTF OK: {struct_name} ({len(ko_blocks)} block(s), fields={','.join(want_fields)})")
+          PY
 
           find "$MOD_STAGE/lib/modules/$KERNEL_RELEASE" -name '*.ko' -print0 \
             | xargs -0 -P"$(nproc)" "$LLVM_BIN/llvm-strip" --strip-unneeded
